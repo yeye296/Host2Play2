@@ -6,6 +6,7 @@ import html
 import requests
 import tempfile
 import subprocess
+import re
 from datetime import datetime, timezone, timedelta
 from xvfbwrapper import Xvfb
 from DrissionPage import ChromiumPage, ChromiumOptions
@@ -69,23 +70,39 @@ def send_tg_photo(token, chat_id, photo_path, caption, parse_mode='HTML'):
 # ==============================================================================
 def get_server_name(page):
     try:
-        ele = page.ele('#serverName', timeout=2)
-        if ele:
-            return ele.text.strip()
+        # 1. 新版结构：定位 "Service ID"，取它后面的 <h1> 兄弟节点
+        label = page.ele('text=Service ID', timeout=2)
+        if label:
+            ele = label.next('tag:h1')
+            if ele and ele.text.strip():
+                return ele.text.strip()
     except Exception:
         pass
+
+    # 2. 回退：兼容旧版 #serverName 或直接取 <h1>
+    for selector in ['#serverName', 'tag:h1']:
+        try:
+            ele = page.ele(selector, timeout=1)
+            if ele and ele.text.strip():
+                return ele.text.strip()
+        except Exception:
+            pass
     return "未知"
+
 
 def get_expire_time(page):
     try:
-        ele = page.ele('#expireDate', timeout=2)
-        if ele:
-            return ele.text.strip()
+        # 新版页面：找 "Expires in"，取它后面的第 1 个 <p>（如：2d 23:29:59）
+        label = page.ele('text=Expires in', timeout=2)
+        if label:
+            ele = label.next('tag:p', 1)
+            if ele and ele.text.strip():
+                return ele.text.strip()
     except Exception:
         pass
-    # 回退：源版的方式
-    selectors = ['text:Expires in:', 'text:Deletes on:']
-    for selector in selectors:
+
+    # 回退：兼容旧版方式
+    for selector in ['#expireDate', 'text:Expires in:', 'text:Deletes on:']:
         try:
             ele = page.ele(selector, timeout=1)
             if ele:
@@ -97,6 +114,17 @@ def get_expire_time(page):
         except Exception:
             pass
     return "未知"
+
+def parse_countdown_seconds(text):
+    """把 '2d 23:29:59' 或 '23:29:59' 转成总秒数，解析失败返回 None"""
+    if not text:
+        return None
+    m = re.search(r'(?:(\d+)\s*d\s*)?(\d+):(\d+):(\d+)', text, re.IGNORECASE)
+    if not m:
+        return None
+    days = int(m.group(1) or 0)
+    hours, mins, secs = int(m.group(2)), int(m.group(3)), int(m.group(4))
+    return days * 86400 + hours * 3600 + mins * 60 + secs
 
 # ==============================================================================
 # 构建通知
@@ -125,7 +153,8 @@ def build_notification(success, url, server_name, old_expire, new_expire=None, f
 
 def capture_page_screenshot(page, file_name):
     try:
-        page.get_screenshot(path=file_name)
+        # page.set.window.size(1920, 1080)  # 设置为 1080P 桌面宽度（或用 page.set.window.max()）
+        page.get_screenshot(path=file_name, full_page=True)
         return file_name
     except Exception as e:
         log(f"截图失败: {e}", "WARN")
@@ -551,22 +580,22 @@ def renew_single_url(url):
                 time.sleep(random.uniform(1.0, 2.0))
 
                 log("打开续期弹窗...")
-                renew_btn1 = page.ele('xpath://button[contains(text(), "Renew server")]', timeout=3)
+                renew_btn1 = page.ele('xpath://button[contains(text(), "Renew Server")]', timeout=3)
                 if renew_btn1:
                     try:
                         renew_btn1.click()
                     except:
                         renew_btn1.click(by_js=True)
                 else:
-                    page.run_js("document.querySelectorAll('button').forEach(b => {if(b.textContent.includes('Renew server')) b.click();});")
+                    page.run_js("document.querySelectorAll('button').forEach(b => {if(b.textContent.includes('Renew Server')) b.click();});")
                 time.sleep(3)
 
                 for _ in range(8):
-                    if page.ele('text:Expires in:', timeout=0.5) or page.ele('text:Deletes on:', timeout=0.5):
+                    if page.ele('text:Expires in', timeout=0.5) or page.ele('text:Scheduled removal if unrenewed:', timeout=0.5):
                         break
                     time.sleep(1)
 
-                renew_btn2 = page.ele('xpath://button[contains(text(), "Renew server")]', timeout=2)
+                renew_btn2 = page.ele('xpath://button[contains(text(), "Renew Server")]', timeout=2)
                 if renew_btn2:
                     try:
                         renew_btn2.click()
@@ -577,12 +606,8 @@ def renew_single_url(url):
                 # reCAPTCHA 破解
                 anchor_frame = find_recaptcha_frame(page, "anchor")
                 if not anchor_frame:
-                    log("未检测到 reCAPTCHA，检查是否已直接成功")
-                    new_expire = get_expire_time(page)
-                    if new_expire != old_expire and new_expire != "未知":
-                        success = True
-                    else:
-                        failure_reason = "未找到 reCAPTCHA 验证码区域"
+                    log("未检测到 reCAPTCHA")
+                    failure_reason = "未找到 reCAPTCHA 验证码区域"
                     break
 
                 log("启动 reCAPTCHA 音频破解...")
@@ -609,16 +634,30 @@ def renew_single_url(url):
                     failure_reason = "未通过 reCAPTCHA 验证"
                     break
 
-                log("点击最终 Renew 按钮")
-                final_btn = page.ele('xpath://button[normalize-space(text())="Renew"]', timeout=3)
+                log("等待并点击最终 Confirm Renewal 按钮")
+                final_btn = page.ele(
+                    'xpath://button[(normalize-space()="Confirm Renewal" or normalize-space()="Renew") and not(@disabled)]',
+                    timeout=15
+                )
                 if final_btn:
                     try:
                         final_btn.click()
-                    except:
+                    except Exception:
                         final_btn.click(by_js=True)
+
                     time.sleep(10)
                     new_expire = get_expire_time(page)
-                    if new_expire != old_expire and new_expire != "未知":
+
+                    old_sec = parse_countdown_seconds(old_expire)
+                    new_sec = parse_countdown_seconds(new_expire)
+
+                    # 如果都能解析成秒数，必须“新时间 > 旧时间”才算更新成功
+                    if old_sec is not None and new_sec is not None:
+                        is_updated = new_sec > old_sec
+                    else:
+                        is_updated = (new_expire != old_expire and new_expire != "未知")
+
+                    if is_updated:
                         log(f"到期时间已更新: {old_expire} -> {new_expire}")
                         success = True
                     else:
@@ -626,9 +665,16 @@ def renew_single_url(url):
                         if any(w in page_text for w in ["successfully", "renewed"]):
                             success = True
                         else:
-                            failure_reason = "续期后未检测到成功标志"
+                            failure_reason = f"续期后未检测到成功标志 (过期时间未增加: {old_expire} -> {new_expire})"
                 else:
-                    failure_reason = "找不到最终 Renew 按钮"
+                    disabled_btn = page.ele(
+                        'xpath://button[normalize-space()="Confirm Renewal" or normalize-space()="Renew"]',
+                        timeout=1
+                    )
+                    if disabled_btn:
+                        failure_reason = "Confirm Renewal 按钮一直处于禁用(disabled)状态，可能未完成前置验证"
+                    else:
+                        failure_reason = "找不到最终 Confirm Renewal 按钮"
                 break
 
             except Exception as e:
